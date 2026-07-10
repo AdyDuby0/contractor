@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Generátor faktur – Česká republika</title>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    @page { size: A4; margin: 12mm; }
+    @media print {
+      .print\:hidden { display: none !important; }
+      body { background: #fff !important; }
+    }
+    body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  </style>
+</head>
+<body class="bg-gray-100">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    // ---- Preconfigured product / service presets (editable defaults) ----
+    // Each preset provides a default description, unit, and unit price.
+    // The user can pick a preset and then freely override the text and price.
+    const PRESETS = [
+      { id: 'p_custom',  label: '— Vlastní text —',                  desc: '',                                                unit: 'ks',   price: 0 },
+      { id: 'p_consult', label: 'Konzultace',                        desc: 'Odborná konzultace',                              unit: 'hod',  price: 800 },
+      { id: 'p_dev',     label: 'Vývojové práce',                    desc: 'Programátorské a vývojové práce',                 unit: 'hod',  price: 1200 },
+      { id: 'p_design',  label: 'Grafické práce',                    desc: 'Grafický návrh a design',                         unit: 'hod',  price: 900 },
+      { id: 'p_goods',   label: 'Zboží',                             desc: 'Dodané zboží',                                    unit: 'ks',   price: 0 },
+      { id: 'p_service', label: 'Služba (paušál)',                   desc: 'Poskytnutá služba',                               unit: 'ks',   price: 0 },
+      { id: 'p_license', label: 'Licence',                           desc: 'Licenční poplatek',                               unit: 'ks',   price: 0 },
+    ];
+
+    const CZK = (n) => (Number(n) || 0).toLocaleString('cs-CZ', { minimumFractionDigits: 0, maximumFractionDigits: 2 }) + ' Kč';
+    const dateCZ = (d) => new Date(d).toLocaleDateString('cs-CZ');
+    const todayISO = () => new Date().toISOString().slice(0, 10);
+    const plusDaysISO = (days) => new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+
+    const STORAGE_KEY = 'cz_invoice_generator_v1';
+
+    function newItem() {
+      return { id: Math.random().toString(36).slice(2), preset: 'p_custom', desc: '', qty: 1, unit: 'ks', price: 0, vat: 21 };
+    }
+
+    function App() {
+      // ---- Header / meta ----
+      const [invoiceNumber, setInvoiceNumber] = useState('20260001');
+      const [variableSymbol, setVariableSymbol] = useState('20260001');
+      const [constantSymbol, setConstantSymbol] = useState('0308');
+      const [issueDate, setIssueDate] = useState(todayISO());
+      const [dueDate, setDueDate] = useState(plusDaysISO(14));
+      const [taxDate, setTaxDate] = useState(todayISO());
+      const [isVatPayer, setIsVatPayer] = useState(false);
+
+      // ---- Payment ----
+      const [paymentMethod, setPaymentMethod] = useState('Bankovním převodem');
+      const [bankAccount, setBankAccount] = useState('123456789/0800');
+      const [iban, setIban] = useState('');
+
+      // ---- Parties ----
+      const [supplier, setSupplier] = useState({
+        name: 'Moje firma s.r.o.', address: 'Pražská 123\n110 00 Praha 1', ico: '12345678', dic: 'CZ12345678'
+      });
+      const [customer, setCustomer] = useState({ name: '', address: '', ico: '', dic: '' });
+
+      // ---- Line items ----
+      const [items, setItems] = useState([{ ...newItem(), preset: 'p_consult', desc: 'Odborná konzultace', unit: 'hod', price: 800 }]);
+
+      const [note, setNote] = useState('Děkujeme za Vaši důvěru.');
+
+      // ---- Persistence ----
+      useEffect(() => {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+          try {
+            const p = JSON.parse(saved);
+            if (p.supplier) setSupplier(p.supplier);
+            if (p.customer) setCustomer(p.customer);
+            if (p.items) setItems(p.items);
+            if (p.invoiceNumber) setInvoiceNumber(p.invoiceNumber);
+            if (p.variableSymbol) setVariableSymbol(p.variableSymbol);
+            if (typeof p.isVatPayer === 'boolean') setIsVatPayer(p.isVatPayer);
+            if (p.bankAccount) setBankAccount(p.bankAccount);
+            if (p.iban) setIban(p.iban);
+            if (p.paymentMethod) setPaymentMethod(p.paymentMethod);
+            if (p.note !== undefined) setNote(p.note);
+          } catch (e) { /* ignore corrupt draft */ }
+        }
+      }, []);
+
+      const saveDraft = () => {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+          supplier, customer, items, invoiceNumber, variableSymbol,
+          isVatPayer, bankAccount, iban, paymentMethod, note
+        }));
+        alert('Faktura uložena do prohlížeče.');
+      };
+
+      // ---- Item helpers ----
+      const updateItem = (id, patch) => setItems(items.map(it => it.id === id ? { ...it, ...patch } : it));
+      const removeItem = (id) => setItems(items.filter(it => it.id !== id));
+      const addItem = () => setItems([...items, newItem()]);
+      const applyPreset = (id, presetId) => {
+        const p = PRESETS.find(x => x.id === presetId);
+        if (!p) return;
+        const patch = { preset: presetId };
+        if (presetId !== 'p_custom') { patch.desc = p.desc; patch.unit = p.unit; patch.price = p.price; }
+        updateItem(id, patch);
+      };
+
+      // ---- Totals ----
+      const lineBase = (it) => (Number(it.qty) || 0) * (Number(it.price) || 0);
+      const lineVat = (it) => isVatPayer ? lineBase(it) * (Number(it.vat) || 0) / 100 : 0;
+      const totalBase = items.reduce((s, it) => s + lineBase(it), 0);
+      const totalVat = items.reduce((s, it) => s + lineVat(it), 0);
+      const grandTotal = totalBase + totalVat;
+
+      // VAT breakdown by rate (for VAT payers)
+      const vatBreakdown = {};
+      if (isVatPayer) {
+        items.forEach(it => {
+          const rate = Number(it.vat) || 0;
+          if (!vatBreakdown[rate]) vatBreakdown[rate] = { base: 0, vat: 0 };
+          vatBreakdown[rate].base += lineBase(it);
+          vatBreakdown[rate].vat += lineVat(it);
+        });
+      }
+
+      const inputCls = "w-full p-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none";
+
+      return (
+        <div className="min-h-screen p-4 md:p-8 grid grid-cols-1 xl:grid-cols-3 gap-8 text-gray-800">
+
+          {/* ===================== CONTROL PANEL ===================== */}
+          <div className="xl:col-span-1 bg-white p-6 rounded-2xl shadow-sm border border-gray-200 print:hidden space-y-6 self-start">
+            <div>
+              <h2 className="text-xl font-bold tracking-tight text-gray-900 mb-1">Generátor faktur</h2>
+              <p className="text-sm text-gray-500">Vlastní položky &amp; text · Česká republika</p>
+            </div>
+
+            <hr className="border-gray-200" />
+
+            {/* Supplier */}
+            <div className="space-y-3">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-gray-500">Dodavatel</h3>
+              <input className={inputCls} placeholder="Název firmy / jméno" value={supplier.name} onChange={e => setSupplier({ ...supplier, name: e.target.value })} />
+              <textarea className={inputCls} rows="2" placeholder="Adresa" value={supplier.address} onChange={e => setSupplier({ ...supplier, address: e.target.value })} />
+              <div className="grid grid-cols-2 gap-2">
+                <input className={inputCls} placeholder="IČO" value={supplier.ico} onChange={e => setSupplier({ ...supplier, ico: e.target.value })} />
+                <input className={inputCls} placeholder="DIČ" value={supplier.dic} onChange={e => setSupplier({ ...supplier, dic: e.target.value })} />
+              </div>
+            </div>
+
+            <hr className="border-gray-200" />
+
+            {/* Customer */}
+            <div className="space-y-3">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-gray-500">Odběratel</h3>
+              <input className={inputCls} placeholder="Název firmy / jméno" value={customer.name} onChange={e => setCustomer({ ...customer, name: e.target.value })} />
+              <textarea className={inputCls} rows="2" placeholder="Adresa" value={customer.address} onChange={e => setCustomer({ ...customer, address: e.target.value })} />
+              <div className="grid grid-cols-2 gap-2">
+                <input className={inputCls} placeholder="IČO" value={customer.ico} onChange={e => setCustomer({ ...customer, ico: e.target.value })} />
+                <input className={inputCls} placeholder="DIČ" value={customer.dic} onChange={e => setCustomer({ ...customer, dic: e.target.value })} />
+              </div>
+            </div>
+
+            <hr className="border-gray-200" />
+
+            {/* Line items */}
+            <div className="space-y-4">
+              <h3 className="text-sm font-bold uppercase tracking-wider text-gray-500">Položky faktury</h3>
+              {items.map((it, idx) => (
+                <div key={it.id} className="p-3 bg-gray-50 rounded-xl border border-gray-200 space-y-2">
+                  <div className="flex justify-between items-center">
+                    <span className="text-xs font-bold text-gray-400">Položka {idx + 1}</span>
+                    {items.length > 1 && (
+                      <button onClick={() => removeItem(it.id)} className="text-xs text-red-500 hover:text-red-700 font-medium">Odebrat</button>
+                    )}
+                  </div>
+                  <select className={inputCls + " bg-white"} value={it.preset} onChange={e => applyPreset(it.id, e.target.value)}>
+                    {PRESETS.map(p => <option key={p.id} value={p.id}>{p.label}</option>)}
+                  </select>
+                  <textarea className={inputCls} rows="2" placeholder="Popis položky (vlastní text)" value={it.desc} onChange={e => updateItem(it.id, { desc: e.target.value })} />
+                  <div className="grid grid-cols-3 gap-2">
+                    <div>
+                      <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Množství</label>
+                      <input type="number" step="any" className={inputCls} value={it.qty} onChange={e => updateItem(it.id, { qty: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">MJ</label>
+                      <input className={inputCls} value={it.unit} onChange={e => updateItem(it.id, { unit: e.target.value })} />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Cena/MJ</label>
+                      <input type="number" step="any" className={inputCls} value={it.price} onChange={e => updateItem(it.id, { price: e.target.value })} />
+                    </div>
+                  </div>
+                  {isVatPayer && (
+                    <div>
+                      <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Sazba DPH</label>
+                      <select className={inputCls + " bg-white"} value={it.vat} onChange={e => updateItem(it.id, { vat: Number(e.target.value) })}>
+                        <option value={21}>21 %</option>
+                        <option value={12}>12 %</option>
+                        <option value={0}>0 %</option>
+                      </select>
+                    </div>
+                  )}
+                  <div className="text-right text-xs text-gray-500">Celkem bez DPH: <span className="font-semibold text-gray-800">{CZK(lineBase(it))}</span></div>
+                </div>
+              ))}
+              <button onClick={addItem} className="w-full px-4 py-2 border-2 border-dashed border-gray-300 text-gray-600 text-sm font-medium rounded-lg hover:border-indigo-400 hover:text-indigo-600 transition">
+                + Přidat položku
+              </button>
+            </div>
+
+            <hr className="border-gray-200" />
+
+            {/* Invoice meta & payment */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between text-sm">
+                <label htmlFor="vatPayer" className="font-medium text-gray-700 cursor-pointer select-none">Plátce DPH</label>
+                <input id="vatPayer" type="checkbox" className="h-4 w-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer" checked={isVatPayer} onChange={e => setIsVatPayer(e.target.checked)} />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Číslo faktury</label>
+                  <input className={inputCls} value={invoiceNumber} onChange={e => setInvoiceNumber(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Variabilní symbol</label>
+                  <input className={inputCls} value={variableSymbol} onChange={e => setVariableSymbol(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Konstantní symbol</label>
+                  <input className={inputCls} value={constantSymbol} onChange={e => setConstantSymbol(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Způsob úhrady</label>
+                  <input className={inputCls} value={paymentMethod} onChange={e => setPaymentMethod(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Datum vystavení</label>
+                  <input type="date" className={inputCls} value={issueDate} onChange={e => setIssueDate(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Datum splatnosti</label>
+                  <input type="date" className={inputCls} value={dueDate} onChange={e => setDueDate(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">DUZP</label>
+                  <input type="date" className={inputCls} value={taxDate} onChange={e => setTaxDate(e.target.value)} />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Číslo účtu</label>
+                  <input className={inputCls} value={bankAccount} onChange={e => setBankAccount(e.target.value)} />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">IBAN (nepovinné)</label>
+                  <input className={inputCls} value={iban} onChange={e => setIban(e.target.value)} />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-gray-400 mb-0.5">Poznámka</label>
+                <textarea className={inputCls} rows="2" value={note} onChange={e => setNote(e.target.value)} />
+              </div>
+            </div>
+
+            {/* Buttons */}
+            <div className="grid grid-cols-2 gap-2 pt-2">
+              <button onClick={saveDraft} className="px-4 py-2 bg-gray-200 text-gray-800 text-sm font-medium rounded-lg hover:bg-gray-300 transition">Uložit</button>
+              <button onClick={() => window.print()} className="px-4 py-2 bg-indigo-600 text-white text-sm font-medium rounded-lg hover:bg-indigo-700 shadow-sm transition">Tisk / PDF</button>
+            </div>
+          </div>
+
+          {/* ===================== INVOICE PREVIEW ===================== */}
+          <div className="xl:col-span-2 bg-white p-8 md:p-12 rounded-2xl shadow-sm border border-gray-200 print:border-0 print:shadow-none print:p-0 min-h-[297mm] w-full max-w-[210mm] mx-auto flex flex-col justify-between text-sm">
+
+            <div>
+              {/* Header */}
+              <div className="flex justify-between items-start border-b-2 border-gray-800 pb-6 mb-6">
+                <div>
+                  <h1 className="text-3xl font-light text-gray-900 tracking-tight">FAKTURA{isVatPayer ? ' – daňový doklad' : ''}</h1>
+                  <p className="text-sm text-gray-500 mt-1">Číslo dokladu: <span className="font-semibold text-gray-800">{invoiceNumber}</span></p>
+                </div>
+                <div className="text-right text-xs text-gray-500 space-y-1">
+                  <p>Variabilní symbol: <span className="font-bold text-gray-950 text-sm">{variableSymbol}</span></p>
+                  {constantSymbol && <p>Konstantní symbol: {constantSymbol}</p>}
+                </div>
+              </div>
+
+              {/* Parties */}
+              <div className="grid grid-cols-2 gap-8 border border-gray-200 rounded-xl p-4 mb-6 bg-gray-50/50">
+                <div className="space-y-1">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-2">Dodavatel</h3>
+                  <p className="font-bold text-gray-900">{supplier.name || '—'}</p>
+                  <p className="text-gray-600 whitespace-pre-line text-xs">{supplier.address}</p>
+                  <div className="pt-2 text-xs space-y-0.5">
+                    {supplier.ico && <p><span className="text-gray-400">IČO:</span> {supplier.ico}</p>}
+                    {supplier.dic && <p><span className="text-gray-400">DIČ:</span> {supplier.dic}</p>}
+                  </div>
+                </div>
+                <div className="space-y-1 border-l border-gray-200 pl-6">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-gray-400 mb-2">Odběratel</h3>
+                  {customer.name ? (
+                    <React.Fragment>
+                      <p className="font-bold text-gray-900">{customer.name}</p>
+                      <p className="text-gray-600 whitespace-pre-line text-xs">{customer.address || 'Adresa neuvedena'}</p>
+                      <div className="pt-2 text-xs space-y-0.5">
+                        {customer.ico && <p><span className="text-gray-400">IČO:</span> {customer.ico}</p>}
+                        {customer.dic && <p><span className="text-gray-400">DIČ:</span> {customer.dic}</p>}
+                      </div>
+                    </React.Fragment>
+                  ) : (
+                    <p className="text-gray-400 italic text-xs pt-2">Vyplňte údaje odběratele v levém panelu…</p>
+                  )}
+                </div>
+              </div>
+
+              {/* Dates + payment */}
+              <div className="grid grid-cols-4 gap-4 border-b border-gray-200 pb-4 mb-6 text-xs text-gray-600">
+                <div><span className="block text-gray-400">Datum vystavení</span><span className="font-medium text-gray-900">{dateCZ(issueDate)}</span></div>
+                <div><span className="block text-gray-400">Datum splatnosti</span><span className="font-medium text-gray-900">{dateCZ(dueDate)}</span></div>
+                {isVatPayer && <div><span className="block text-gray-400">DUZP</span><span className="font-medium text-gray-900">{dateCZ(taxDate)}</span></div>}
+                <div><span className="block text-gray-400">Způsob úhrady</span><span className="font-medium text-gray-900">{paymentMethod}</span></div>
+              </div>
+
+              {/* Items table */}
+              <table className="w-full text-left border-collapse mb-8 text-xs">
+                <thead>
+                  <tr className="border-b border-gray-300 text-gray-400 uppercase tracking-wider text-[10px]">
+                    <th className="py-2 font-semibold">Popis položky</th>
+                    <th className="py-2 text-right font-semibold">Množství</th>
+                    <th className="py-2 text-right font-semibold">Cena/MJ</th>
+                    {isVatPayer && <th className="py-2 text-right font-semibold">DPH</th>}
+                    <th className="py-2 text-right font-semibold">Celkem bez DPH</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100 text-gray-700">
+                  {items.map(it => (
+                    <tr key={it.id}>
+                      <td className="py-3 font-medium text-gray-900 whitespace-pre-line align-top">{it.desc || <span className="text-gray-300">(bez popisu)</span>}</td>
+                      <td className="py-3 text-right align-top">{Number(it.qty) || 0} {it.unit}</td>
+                      <td className="py-3 text-right align-top">{CZK(it.price)}</td>
+                      {isVatPayer && <td className="py-3 text-right align-top">{Number(it.vat) || 0} %</td>}
+                      <td className="py-3 text-right align-top">{CZK(lineBase(it))}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Totals */}
+            <div className="border-t border-gray-200 pt-4 mt-auto">
+              <div className="flex justify-between items-end gap-8">
+                {/* Payment info */}
+                <div className="text-xs text-gray-500 space-y-0.5">
+                  <p className="font-semibold text-gray-700 uppercase tracking-wider text-[10px] mb-1">Platební údaje</p>
+                  {bankAccount && <p>Číslo účtu: <span className="text-gray-900">{bankAccount}</span></p>}
+                  {iban && <p>IBAN: <span className="text-gray-900">{iban}</span></p>}
+                  <p>Variabilní symbol: <span className="text-gray-900">{variableSymbol}</span></p>
+                </div>
+
+                {/* Sums */}
+                <div className="w-1/2 space-y-1.5 text-xs">
+                  <div className="flex justify-between text-gray-500">
+                    <span>Základ daně (bez DPH):</span><span>{CZK(totalBase)}</span>
+                  </div>
+                  {isVatPayer && Object.keys(vatBreakdown).sort((a, b) => b - a).map(rate => (
+                    <div key={rate} className="flex justify-between text-gray-500">
+                      <span>DPH {rate} %:</span><span>{CZK(vatBreakdown[rate].vat)}</span>
+                    </div>
+                  ))}
+                  <div className="flex justify-between border-t-2 border-gray-900 pt-2 text-base font-bold text-gray-900">
+                    <span>Celkem k úhradě:</span><span>{CZK(grandTotal)}</span>
+                  </div>
+                </div>
+              </div>
+
+              {!isVatPayer && (
+                <p className="text-[11px] text-gray-400 italic mt-6">Dodavatel není plátcem DPH.</p>
+              )}
+              {note && <p className="text-xs text-gray-600 mt-6">{note}</p>}
+
+              <div className="text-center text-[10px] text-gray-400 mt-10 border-t border-gray-100 pt-4">
+                Vygenerováno generátorem faktur · Strana 1 / 1
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
