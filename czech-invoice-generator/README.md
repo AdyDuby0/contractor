@@ -13,6 +13,10 @@ the description, quantity, unit, and price.
 - Czech invoice essentials: dodavatel / odběratel (IČO, DIČ), variabilní &
   konstantní symbol, datum vystavení / splatnosti / DUZP, způsob úhrady, číslo účtu, IBAN.
 - Optional VAT (plátce DPH) with per-line rates (21 % / 12 % / 0 %) and a VAT breakdown.
+- **QR Platba** payment QR code (Czech SPD 1.0 standard) generated from the payment
+  details — IBAN, amount, variabilní & konstantní symbol, and message. If the IBAN
+  field is empty, the local account number (`123456789/0800`) is converted to IBAN
+  automatically. Scannable by all Czech banking apps.
 - Save to browser (localStorage) and Print / export to PDF (browser print → Save as PDF).
 
 ## Usage
