@@ -1,0 +1,19 @@
+# Netlify configuration.
+# The Sword Price Scanner is a static site (no build step) living in the
+# sword-price-scanner/ subfolder. Publishing that folder serves index.html
+# as the site root, so the deployed URL opens straight into the app.
+[build]
+  publish = "sword-price-scanner"
+  command = ""
+
+# Long-cache the bundled libraries (they're versioned/immutable); the service
+# worker and HTML stay uncached so updates are picked up on the next visit.
+[[headers]]
+  for = "/vendor/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"
