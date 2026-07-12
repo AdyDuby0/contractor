@@ -148,13 +148,12 @@
       return <span className={"inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold " + color}>{children}</span>;
     }
 
-    // Secondary (converted) price line
+    // Secondary (converted) price line. Shows nothing unless the seller has
+    // chosen a second currency; EUR is always the main price on its own.
     function ConvertedLine({ eur, cur, rates, className }) {
+      if (!cur || eur == null) return null;
       const v = convert(eur, cur, rates);
-      if (v == null) {
-        if (eur == null) return null;
-        return <div className={"text-slate-500 " + (className || "")}>{cur}: connect once for rate</div>;
-      }
+      if (v == null) return <div className={"text-slate-500 " + (className || "")}>{cur}: connect once for rate</div>;
       return <div className={className}>{fmtMoney(v, cur)}</div>;
     }
 
@@ -302,8 +301,17 @@
           <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700 max-h-[85vh] overflow-y-auto"
                onClick={(e) => e.stopPropagation()}>
             <div className="w-10 h-1.5 bg-slate-600 rounded-full mx-auto mb-4"></div>
-            <h2 className="text-xl font-bold text-white mb-1">Convert prices to…</h2>
-            <p className="text-xs text-slate-400 mb-4">{ageText}</p>
+            <h2 className="text-xl font-bold text-white mb-1">Second currency</h2>
+            <p className="text-xs text-slate-400 mb-4">Euro is always the main price. {ageText}</p>
+            <button onClick={() => onPick("")}
+              className={"w-full text-left rounded-xl px-3 py-2.5 border mb-2 " + (!cur
+                ? "bg-emerald-600/20 border-emerald-500"
+                : "bg-slate-800 border-slate-700 active:bg-slate-700")}>
+              <div className="flex items-center justify-between">
+                <span className="text-white font-bold">None — show Euro only</span>
+                {!cur && <span className="text-emerald-400">✓</span>}
+              </div>
+            </button>
             <div className="grid grid-cols-2 gap-2 mb-4">
               {CURRENCY_CODES.map((c) => {
                 const sample = convert(100, c, rates);
@@ -549,7 +557,9 @@
     function App() {
       const [products, setProducts] = useState(loadCatalog);
       const [query, setQuery] = useState("");
-      const [cur, setCur] = useState(() => localStorage.getItem(CURRENCY_KEY) || "HUF");
+      // Euro is always the base price. The second currency is "none" ("") until
+      // the seller picks one.
+      const [cur, setCur] = useState(() => localStorage.getItem(CURRENCY_KEY) || "");
       const [ratesState, setRatesState] = useState(loadRates);
       const rates = ratesState && ratesState.rates;
 
@@ -609,7 +619,7 @@
             <div className="flex items-center justify-between mb-3">
               <h1 className="text-lg font-bold text-white flex items-center gap-2">🗡️ Sword Prices</h1>
               <div className="flex items-center gap-2">
-                <button onClick={() => setCurPicker(true)} className="text-emerald-300 text-sm font-semibold bg-slate-800 rounded-full px-3 py-1.5">€ → {cur}</button>
+                <button onClick={() => setCurPicker(true)} className="text-emerald-300 text-sm font-semibold bg-slate-800 rounded-full px-3 py-1.5">{cur ? "€ → " + cur : "＋ currency"}</button>
                 <button onClick={() => setMenu(true)} className="text-slate-400 text-sm bg-slate-800 rounded-full px-3 py-1.5">Data</button>
               </div>
             </div>
@@ -650,7 +660,9 @@
                       <div>
                         <div className="text-5xl font-extrabold text-emerald-400 leading-none">{p.eur != null ? fmtMoney(p.eur, "EUR") : "—"}</div>
                         <div className="text-xl text-sky-300 mt-2">
-                          {conv != null ? fmtMoney(conv, cur) : (p.eur != null ? cur + ": connect once for live rate" : "price not set")}
+                          {p.eur == null
+                            ? "price not set"
+                            : (!cur ? "" : (conv != null ? fmtMoney(conv, cur) : cur + ": connect once for live rate"))}
                         </div>
                       </div>
                       <div className="text-right">

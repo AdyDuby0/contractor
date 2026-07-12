@@ -32,11 +32,12 @@ normal app and works **offline** at the venue.
 
 ## 💱 Live currency conversion
 
-EUR is the **base price** (the source of truth). The app converts it live into
-one other currency of your choice:
+EUR is always the **main price** (the source of truth). By default that's the
+**only** price shown — there's no second currency until you add one:
 
-- Tap **€ → XXX** (top bar) to open the currency picker and choose the country
-  you're selling in. Your choice is remembered.
+- Tap **＋ currency** (top bar) to pick the country you're selling in; the button
+  then reads **€ → XXX** and a converted second price appears under every EUR
+  price. Your choice is remembered. Pick **None** to go back to Euro-only.
 - Rates come from a free European Central Bank feed and are **cached on the
   phone**, so the last known rate keeps working **offline**. The picker shows how
   fresh they are and has an **"Update exchange rates now"** button.
