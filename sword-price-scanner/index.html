@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <title>Sword Price Scanner</title>
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="icons/icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
+
+  <!-- All core libraries are bundled locally so the app works fully offline. -->
+  <link rel="stylesheet" href="vendor/tailwind.css" />
+  <script src="vendor/react.production.min.js"></script>
+  <script src="vendor/react-dom.production.min.js"></script>
+  <script src="vendor/babel.min.js"></script>
+  <!-- OCR engine: bundled. On first camera scan it fetches a language model
+       from the internet (~few MB, then cached). Typing the code always works
+       offline, so OCR is an optional convenience. -->
+  <script src="vendor/tesseract.min.js"></script>
+  <script src="products.js"></script>
+
+  <style>
+    html, body { background: #0f172a; overscroll-behavior: none; }
+    body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; -webkit-tap-highlight-color: transparent; }
+    /* hide number input spinners */
+    input[type=number]::-webkit-inner-spin-button,
+    input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+    .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+    .safe-top { padding-top: env(safe-area-inset-top); }
+    ::-webkit-scrollbar { width: 0; height: 0; }
+  </style>
+</head>
+<body>
+  <div id="root" class="min-h-screen"></div>
+
+  <script type="text/babel" data-presets="react">
+    const { useState, useEffect, useMemo, useRef, useCallback } = React;
+
+    const STORE_KEY = "sword_scanner_overrides_v1";
+    const EUR_HUF = 380; // fallback conversion rate for auto-suggesting a missing price
+
+    // ---------- helpers ----------
+    // Normalise a code for matching: strip anything that isn't a letter/number, uppercase.
+    const norm = (s) => (s || "").toString().toUpperCase().replace(/[^A-Z0-9]/g, "");
+    // Just the digits of a code (used to match OCR results / numeric keypad).
+    const digitsOf = (s) => (s || "").toString().replace(/[^0-9]/g, "");
+    const fmtHuf = (n) => n == null ? null : n.toLocaleString("hu-HU") + " Ft";
+    const fmtEur = (n) => n == null ? null : "€" + n;
+
+    // Merge seed data with any saved per-item overrides from localStorage.
+    function loadProducts() {
+      let overrides = {};
+      try { overrides = JSON.parse(localStorage.getItem(STORE_KEY) || "{}"); } catch (e) {}
+      const seed = (window.SEED_PRODUCTS || []).map((p, i) => ({ id: norm(p.code) || ("row" + i), ...p }));
+      return seed.map((p) => overrides[p.id] ? { ...p, ...overrides[p.id] } : p);
+    }
+    function saveOverride(id, patch) {
+      let overrides = {};
+      try { overrides = JSON.parse(localStorage.getItem(STORE_KEY) || "{}"); } catch (e) {}
+      overrides[id] = { ...(overrides[id] || {}), ...patch };
+      localStorage.setItem(STORE_KEY, JSON.stringify(overrides));
+    }
+
+    // ---------- small UI pieces ----------
+    function Badge({ children, color }) {
+      return <span className={"inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold " + color}>{children}</span>;
+    }
+
+    function PriceCard({ p, onOpen }) {
+      const needsPrice = p.eur == null;
+      return (
+        <button onClick={() => onOpen(p)}
+          className="w-full text-left bg-slate-800 active:bg-slate-700 rounded-2xl p-4 mb-2.5 border border-slate-700 flex items-center gap-3">
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xl font-bold text-white tracking-wide">{p.code}</span>
+              {!p.verified && <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
+              {needsPrice && <Badge color="bg-rose-500/20 text-rose-300">no price</Badge>}
+            </div>
+            <div className="text-sm text-slate-400 truncate">{p.name || p.category}</div>
+            <div className="text-xs text-slate-500 mt-0.5">
+              {p.category}{p.stock != null ? " · " + p.stock + " in stock" : ""}
+            </div>
+          </div>
+          <div className="text-right shrink-0">
+            <div className="text-2xl font-extrabold text-emerald-400 leading-none">
+              {p.eur != null ? fmtEur(p.eur) : "—"}
+            </div>
+            <div className="text-sm text-sky-300 mt-1">
+              {p.huf != null ? fmtHuf(p.huf) : (p.eur != null ? "~" + fmtHuf(Math.round(p.eur * EUR_HUF / 1000) * 1000) : "")}
+            </div>
+          </div>
+        </button>
+      );
+    }
+
+    // ---------- Edit sheet ----------
+    function EditSheet({ p, onClose, onSaved }) {
+      const [eur, setEur] = useState(p.eur ?? "");
+      const [huf, setHuf] = useState(p.huf ?? "");
+      const [stock, setStock] = useState(p.stock ?? "");
+      const [name, setName] = useState(p.name ?? "");
+
+      const save = (verified) => {
+        const patch = {
+          eur: eur === "" ? null : Number(eur),
+          huf: huf === "" ? null : Number(huf),
+          stock: stock === "" ? null : Number(stock),
+          name,
+          verified,
+        };
+        saveOverride(p.id, patch);
+        onSaved({ ...p, ...patch });
+      };
+
+      return (
+        <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/60" onClick={onClose}>
+          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700"
+               onClick={(e) => e.stopPropagation()}>
+            <div className="w-10 h-1.5 bg-slate-600 rounded-full mx-auto mb-4"></div>
+            <div className="flex items-center justify-between mb-1">
+              <h2 className="text-2xl font-bold text-white">{p.code}</h2>
+              {p.verified
+                ? <Badge color="bg-emerald-500/20 text-emerald-300">✓ verified</Badge>
+                : <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
+            </div>
+            <p className="text-slate-400 text-sm mb-4">{p.category}</p>
+
+            <label className="block text-xs text-slate-400 mb-1">Name / character</label>
+            <input value={name} onChange={(e) => setName(e.target.value)}
+              className="w-full bg-slate-800 text-white rounded-xl px-4 py-3 mb-3 border border-slate-700" />
+
+            <div className="grid grid-cols-2 gap-3 mb-3">
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Price (EUR €)</label>
+                <input type="number" inputMode="decimal" value={eur} onChange={(e) => setEur(e.target.value)}
+                  className="w-full bg-slate-800 text-emerald-300 text-xl font-bold rounded-xl px-4 py-3 border border-slate-700" />
+              </div>
+              <div>
+                <label className="block text-xs text-slate-400 mb-1">Price (Forint Ft)</label>
+                <input type="number" inputMode="numeric" value={huf} onChange={(e) => setHuf(e.target.value)}
+                  className="w-full bg-slate-800 text-sky-300 text-xl font-bold rounded-xl px-4 py-3 border border-slate-700" />
+              </div>
+            </div>
+
+            <label className="block text-xs text-slate-400 mb-1">In stock (balance)</label>
+            <input type="number" inputMode="numeric" value={stock} onChange={(e) => setStock(e.target.value)}
+              className="w-full bg-slate-800 text-white rounded-xl px-4 py-3 mb-5 border border-slate-700" />
+
+            <div className="flex gap-3">
+              <button onClick={() => save(p.verified)}
+                className="flex-1 bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3.5">
+                Save
+              </button>
+              <button onClick={() => save(true)}
+                className="flex-1 bg-emerald-600 active:bg-emerald-500 text-white font-semibold rounded-xl py-3.5">
+                ✓ Confirm price
+              </button>
+            </div>
+            <button onClick={onClose} className="w-full text-slate-400 text-sm py-3 mt-1">Close</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ---------- Camera / OCR scanner ----------
+    function Scanner({ onCode, onClose }) {
+      const videoRef = useRef(null);
+      const canvasRef = useRef(null);
+      const streamRef = useRef(null);
+      const [status, setStatus] = useState("Starting camera…");
+      const [busy, setBusy] = useState(false);
+      const [candidates, setCandidates] = useState([]);
+
+      useEffect(() => {
+        let cancelled = false;
+        (async () => {
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({
+              video: { facingMode: { ideal: "environment" } }, audio: false,
+            });
+            if (cancelled) { stream.getTracks().forEach(t => t.stop()); return; }
+            streamRef.current = stream;
+            if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
+            setStatus("Point at the code, then tap Capture");
+          } catch (e) {
+            setStatus("Camera unavailable — type the code instead. (" + (e.message || e.name) + ")");
+          }
+        })();
+        return () => { cancelled = true; if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop()); };
+      }, []);
+
+      const capture = async () => {
+        const v = videoRef.current, c = canvasRef.current;
+        if (!v || !c || !v.videoWidth) return;
+        setBusy(true); setCandidates([]); setStatus("Reading… hold still");
+        // Crop the centre band (where the code usually sits) for a cleaner read.
+        const cw = v.videoWidth, ch = v.videoHeight;
+        const cropH = Math.round(ch * 0.5), cropY = Math.round(ch * 0.25);
+        c.width = cw; c.height = cropH;
+        c.getContext("2d").drawImage(v, 0, cropY, cw, cropH, 0, 0, cw, cropH);
+        try {
+          const { data } = await Tesseract.recognize(c, "eng", {
+            tessedit_char_whitelist: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ()-",
+          });
+          const text = (data.text || "").toUpperCase();
+          // Pull out plausible code tokens: 2+ digit runs, optionally with a letter/-suffix.
+          const found = new Set();
+          (text.match(/\(?\d{2,6}[A-Z]?(?:-\d)?\)?/g) || []).forEach(m => {
+            const clean = m.replace(/[()]/g, "");
+            if (digitsOf(clean).length >= 2) found.add(clean);
+          });
+          const list = [...found].slice(0, 6);
+          if (list.length) { setCandidates(list); setStatus("Tap the code you see:"); }
+          else setStatus("No code found — try again or type it in.");
+        } catch (e) {
+          setStatus("Couldn't read it — type the code instead.");
+        }
+        setBusy(false);
+      };
+
+      return (
+        <div className="fixed inset-0 z-40 bg-black flex flex-col">
+          <div className="relative flex-1 overflow-hidden">
+            <video ref={videoRef} playsInline muted className="absolute inset-0 w-full h-full object-cover"></video>
+            <canvas ref={canvasRef} className="hidden"></canvas>
+            {/* aiming guide */}
+            <div className="absolute inset-x-6 top-1/4 h-1/2 border-2 border-emerald-400/80 rounded-2xl pointer-events-none"></div>
+            <div className="absolute top-0 inset-x-0 safe-top p-4 flex justify-between items-start">
+              <span className="bg-black/60 text-white text-sm px-3 py-1.5 rounded-full">{status}</span>
+              <button onClick={onClose} className="bg-black/60 text-white w-10 h-10 rounded-full text-xl leading-none">✕</button>
+            </div>
+            {candidates.length > 0 && (
+              <div className="absolute bottom-4 inset-x-4 flex flex-wrap gap-2 justify-center">
+                {candidates.map((c) => (
+                  <button key={c} onClick={() => onCode(c)}
+                    className="bg-emerald-600 active:bg-emerald-500 text-white text-lg font-bold px-5 py-3 rounded-2xl">
+                    {c}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="safe-bottom bg-slate-900 p-4 flex gap-3">
+            <button onClick={capture} disabled={busy}
+              className="flex-1 bg-emerald-600 active:bg-emerald-500 disabled:opacity-50 text-white text-lg font-bold rounded-2xl py-4">
+              {busy ? "Reading…" : "📷 Capture"}
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    // ---------- Data menu ----------
+    function DataMenu({ products, onClose, onReset }) {
+      const fileRef = useRef(null);
+      const total = products.length;
+      const verified = products.filter(p => p.verified).length;
+      const noPrice = products.filter(p => p.eur == null).length;
+
+      const doExport = () => {
+        const blob = new Blob([JSON.stringify(products, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = "sword-prices-" + new Date().toISOString().slice(0, 10) + ".json";
+        a.click(); URL.revokeObjectURL(url);
+      };
+      const doImport = (e) => {
+        const f = e.target.files[0]; if (!f) return;
+        const r = new FileReader();
+        r.onload = () => {
+          try {
+            const arr = JSON.parse(r.result);
+            const overrides = {};
+            arr.forEach((p) => { const id = norm(p.code); if (id) overrides[id] = { eur: p.eur, huf: p.huf, stock: p.stock, name: p.name, verified: !!p.verified }; });
+            localStorage.setItem(STORE_KEY, JSON.stringify(overrides));
+            location.reload();
+          } catch (err) { alert("Could not read that file."); }
+        };
+        r.readAsText(f);
+      };
+
+      return (
+        <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/60" onClick={onClose}>
+          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700" onClick={(e) => e.stopPropagation()}>
+            <div className="w-10 h-1.5 bg-slate-600 rounded-full mx-auto mb-4"></div>
+            <h2 className="text-xl font-bold text-white mb-3">Price data</h2>
+            <div className="grid grid-cols-3 gap-2 mb-4 text-center">
+              <div className="bg-slate-800 rounded-xl py-3"><div className="text-2xl font-bold text-white">{total}</div><div className="text-xs text-slate-400">items</div></div>
+              <div className="bg-slate-800 rounded-xl py-3"><div className="text-2xl font-bold text-emerald-400">{verified}</div><div className="text-xs text-slate-400">confirmed</div></div>
+              <div className="bg-slate-800 rounded-xl py-3"><div className="text-2xl font-bold text-rose-400">{noPrice}</div><div className="text-xs text-slate-400">no price</div></div>
+            </div>
+            <button onClick={doExport} className="w-full bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3.5 mb-2">⬇︎ Export / back up prices (JSON)</button>
+            <button onClick={() => fileRef.current.click()} className="w-full bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3.5 mb-2">⬆︎ Import prices from file</button>
+            <input ref={fileRef} type="file" accept="application/json" className="hidden" onChange={doImport} />
+            <button onClick={onReset} className="w-full bg-rose-900/60 active:bg-rose-800 text-rose-200 font-semibold rounded-xl py-3.5 mb-2">↺ Reset all edits to original</button>
+            <button onClick={onClose} className="w-full text-slate-400 text-sm py-3">Close</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ---------- Main app ----------
+    function App() {
+      const [products, setProducts] = useState(loadProducts);
+      const [query, setQuery] = useState("");
+      const [scanning, setScanning] = useState(false);
+      const [editing, setEditing] = useState(null);
+      const [menu, setMenu] = useState(false);
+      const searchRef = useRef(null);
+
+      const updateProduct = (updated) => {
+        setProducts((prev) => prev.map((p) => p.id === updated.id ? updated : p));
+        setEditing(null);
+      };
+
+      const results = useMemo(() => {
+        const q = query.trim();
+        if (!q) return [];
+        const nq = norm(q), dq = digitsOf(q);
+        const scored = [];
+        for (const p of products) {
+          const nc = norm(p.code), dc = digitsOf(p.code);
+          let score = -1;
+          if (nc === nq) score = 100;
+          else if (dq && dc === dq) score = 90;
+          else if (nq && nc.startsWith(nq)) score = 80;
+          else if (dq && dc.startsWith(dq)) score = 70;
+          else if (nq && nc.includes(nq)) score = 50;
+          else if (dq && dc.includes(dq)) score = 40;
+          else if (norm(p.name).includes(nq) || norm(p.category).includes(nq)) score = 20;
+          if (score >= 0) scored.push([score, p]);
+        }
+        scored.sort((a, b) => b[0] - a[0]);
+        return scored.slice(0, 40).map((x) => x[1]);
+      }, [query, products]);
+
+      const exact = results.length && norm(results[0].code) === norm(query.trim());
+
+      return (
+        <div className="max-w-md mx-auto min-h-screen flex flex-col">
+          {/* Header */}
+          <div className="safe-top bg-slate-900 px-4 pt-4 pb-3 sticky top-0 z-20 border-b border-slate-800">
+            <div className="flex items-center justify-between mb-3">
+              <h1 className="text-lg font-bold text-white flex items-center gap-2">🗡️ Sword Prices</h1>
+              <button onClick={() => setMenu(true)} className="text-slate-400 text-sm bg-slate-800 rounded-full px-3 py-1.5">Data</button>
+            </div>
+            <div className="flex gap-2">
+              <input ref={searchRef} value={query} onChange={(e) => setQuery(e.target.value)}
+                inputMode="text" autoComplete="off" autoCapitalize="characters"
+                placeholder="Type a code, e.g. 9374A"
+                className="flex-1 bg-slate-800 text-white text-lg rounded-xl px-4 py-3 border border-slate-700 focus:border-emerald-500 outline-none" />
+              {query
+                ? <button onClick={() => { setQuery(""); searchRef.current?.focus(); }} className="bg-slate-800 text-slate-300 px-4 rounded-xl text-lg">✕</button>
+                : <button onClick={() => setScanning(true)} className="bg-emerald-600 active:bg-emerald-500 text-white px-4 rounded-xl text-xl">📷</button>}
+            </div>
+          </div>
+
+          {/* Body */}
+          <div className="flex-1 px-4 py-3">
+            {!query && (
+              <div className="text-center mt-16 px-6">
+                <div className="text-6xl mb-4">🗡️</div>
+                <p className="text-slate-300 text-lg font-semibold mb-1">Scan a tag or type its code</p>
+                <p className="text-slate-500 text-sm mb-6">The code is the number in brackets on the tag — e.g. <span className="text-slate-300">(9374A)</span>, <span className="text-slate-300">(661)</span>, or the number on the sticker.</p>
+                <button onClick={() => setScanning(true)} className="bg-emerald-600 active:bg-emerald-500 text-white font-bold text-lg rounded-2xl px-8 py-4">📷 Scan tag</button>
+              </div>
+            )}
+
+            {query && exact && (
+              <div className="mb-3">
+                {(() => {
+                  const p = results[0];
+                  return (
+                    <div className="bg-gradient-to-br from-emerald-900/40 to-slate-800 rounded-3xl p-5 border border-emerald-700/50">
+                      <div className="flex items-center gap-2 mb-1">
+                        <span className="text-2xl font-bold text-white">{p.code}</span>
+                        {!p.verified && <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
+                      </div>
+                      <div className="text-slate-300 mb-4">{p.name || p.category}</div>
+                      <div className="flex items-end justify-between">
+                        <div>
+                          <div className="text-5xl font-extrabold text-emerald-400 leading-none">{p.eur != null ? fmtEur(p.eur) : "—"}</div>
+                          <div className="text-lg text-sky-300 mt-2">{p.huf != null ? fmtHuf(p.huf) : (p.eur != null ? "~" + fmtHuf(Math.round(p.eur*EUR_HUF/1000)*1000) : "price not set")}</div>
+                        </div>
+                        <div className="text-right">
+                          {p.stock != null && <div className="text-sm text-slate-400 mb-2">{p.stock} in stock</div>}
+                          <button onClick={() => setEditing(p)} className="bg-slate-700 active:bg-slate-600 text-white text-sm font-semibold rounded-xl px-4 py-2">Edit</button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
+
+            {query && !exact && results.length > 0 && (
+              <div className="text-xs text-slate-500 mb-2">{results.length} match{results.length > 1 ? "es" : ""}</div>
+            )}
+            {query && (exact ? results.slice(1) : results).map((p) => <PriceCard key={p.id} p={p} onOpen={setEditing} />)}
+
+            {query && results.length === 0 && (
+              <div className="text-center mt-16 text-slate-500">
+                <div className="text-4xl mb-3">🤔</div>
+                <p>No sword found for "<span className="text-slate-300">{query}</span>".</p>
+                <p className="text-sm mt-1">Check the code or try just the digits.</p>
+              </div>
+            )}
+          </div>
+
+          {scanning && <Scanner onClose={() => setScanning(false)} onCode={(c) => { setQuery(c); setScanning(false); searchRef.current?.focus(); }} />}
+          {editing && <EditSheet p={editing} onClose={() => setEditing(null)} onSaved={updateProduct} />}
+          {menu && <DataMenu products={products} onClose={() => setMenu(false)} onReset={() => { localStorage.removeItem(STORE_KEY); location.reload(); }} />}
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+
+    // Register the service worker for offline use (ignored when opened via file://).
+    if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+      window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+    }
+  </script>
+</body>
+</html>
