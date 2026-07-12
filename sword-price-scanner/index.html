@@ -25,7 +25,6 @@
   <style>
     html, body { background: #0f172a; overscroll-behavior: none; }
     body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif; -webkit-tap-highlight-color: transparent; }
-    /* hide number input spinners */
     input[type=number]::-webkit-inner-spin-button,
     input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
     .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
@@ -37,39 +36,132 @@
   <div id="root" class="min-h-screen"></div>
 
   <script type="text/babel" data-presets="react">
-    const { useState, useEffect, useMemo, useRef, useCallback } = React;
+    const { useState, useEffect, useMemo, useRef } = React;
 
-    const STORE_KEY = "sword_scanner_overrides_v1";
-    const EUR_HUF = 380; // fallback conversion rate for auto-suggesting a missing price
+    // ------------------------------------------------------------------
+    // Storage keys
+    // ------------------------------------------------------------------
+    const CATALOG_KEY  = "sword_scanner_catalog_v2";   // the full product list (source of truth once edited)
+    const OLD_OVR_KEY  = "sword_scanner_overrides_v1"; // legacy (migrated once)
+    const CURRENCY_KEY = "sword_scanner_currency_v1";  // chosen convert-to currency
+    const RATES_KEY    = "sword_scanner_rates_v1";     // cached exchange rates
 
-    // ---------- helpers ----------
-    // Normalise a code for matching: strip anything that isn't a letter/number, uppercase.
+    // ------------------------------------------------------------------
+    // Currencies we can convert EUR into. `step` = round the converted price
+    // to this increment so it reads like a real cash price.
+    // ------------------------------------------------------------------
+    const CURRENCIES = {
+      HUF: { name: "Hungarian Forint", step: 500 },
+      CZK: { name: "Czech Koruna",     step: 10 },
+      PLN: { name: "Polish Zloty",     step: 5 },
+      RON: { name: "Romanian Leu",     step: 5 },
+      BGN: { name: "Bulgarian Lev",    step: 1 },
+      GBP: { name: "British Pound",    step: 1 },
+      USD: { name: "US Dollar",        step: 1 },
+      CHF: { name: "Swiss Franc",      step: 1 },
+      SEK: { name: "Swedish Krona",    step: 5 },
+      DKK: { name: "Danish Krone",     step: 5 },
+      NOK: { name: "Norwegian Krone",  step: 5 },
+      JPY: { name: "Japanese Yen",     step: 100 },
+    };
+    const CURRENCY_CODES = Object.keys(CURRENCIES);
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
     const norm = (s) => (s || "").toString().toUpperCase().replace(/[^A-Z0-9]/g, "");
-    // Just the digits of a code (used to match OCR results / numeric keypad).
     const digitsOf = (s) => (s || "").toString().replace(/[^0-9]/g, "");
-    const fmtHuf = (n) => n == null ? null : n.toLocaleString("hu-HU") + " Ft";
-    const fmtEur = (n) => n == null ? null : "€" + n;
+    const idFor = (code, i) => norm(code) || ("row" + i);
 
-    // Merge seed data with any saved per-item overrides from localStorage.
-    function loadProducts() {
-      let overrides = {};
-      try { overrides = JSON.parse(localStorage.getItem(STORE_KEY) || "{}"); } catch (e) {}
-      const seed = (window.SEED_PRODUCTS || []).map((p, i) => ({ id: norm(p.code) || ("row" + i), ...p }));
-      return seed.map((p) => overrides[p.id] ? { ...p, ...overrides[p.id] } : p);
-    }
-    function saveOverride(id, patch) {
-      let overrides = {};
-      try { overrides = JSON.parse(localStorage.getItem(STORE_KEY) || "{}"); } catch (e) {}
-      overrides[id] = { ...(overrides[id] || {}), ...patch };
-      localStorage.setItem(STORE_KEY, JSON.stringify(overrides));
+    function fmtMoney(amount, cur) {
+      if (amount == null || isNaN(amount)) return null;
+      try {
+        return new Intl.NumberFormat(undefined, { style: "currency", currency: cur, maximumFractionDigits: 0 }).format(amount);
+      } catch (e) {
+        return amount.toLocaleString() + " " + cur;
+      }
     }
 
-    // ---------- small UI pieces ----------
+    // ---- catalog (products) ----
+    function buildSeed() {
+      return (window.SEED_PRODUCTS || []).map((p, i) => ({ id: idFor(p.code, i), ...p }));
+    }
+    function loadCatalog() {
+      try {
+        const raw = localStorage.getItem(CATALOG_KEY);
+        if (raw) return JSON.parse(raw);
+      } catch (e) {}
+      // One-time migration from the old override format, if present.
+      try {
+        const ovr = JSON.parse(localStorage.getItem(OLD_OVR_KEY) || "null");
+        if (ovr) {
+          const merged = buildSeed().map((p) => ovr[p.id] ? { ...p, ...ovr[p.id] } : p);
+          localStorage.setItem(CATALOG_KEY, JSON.stringify(merged));
+          return merged;
+        }
+      } catch (e) {}
+      return buildSeed();
+    }
+    function saveCatalog(list) { localStorage.setItem(CATALOG_KEY, JSON.stringify(list)); }
+
+    // ---- exchange rates ----
+    function loadRates() {
+      try { return JSON.parse(localStorage.getItem(RATES_KEY) || "null"); } catch (e) { return null; }
+    }
+    // Fetch EUR-based rates for all supported currencies. Tries a couple of
+    // free, key-less providers and caches the result for offline use.
+    async function fetchRates() {
+      const symbols = CURRENCY_CODES.join(",");
+      const urls = [
+        "https://api.frankfurter.dev/v1/latest?base=EUR&symbols=" + symbols,
+        "https://api.frankfurter.app/latest?base=EUR&symbols=" + symbols,
+        "https://open.er-api.com/v6/latest/EUR",
+      ];
+      for (const url of urls) {
+        try {
+          const r = await fetch(url, { cache: "no-store" });
+          if (!r.ok) continue;
+          const j = await r.json();
+          const rates = j.rates || {};
+          if (rates && Object.keys(rates).length) {
+            const kept = {};
+            CURRENCY_CODES.forEach((c) => { if (rates[c] != null) kept[c] = rates[c]; });
+            const payload = { rates: kept, date: j.date || j.time_last_update_utc || "", fetchedAt: Date.now() };
+            localStorage.setItem(RATES_KEY, JSON.stringify(payload));
+            return payload;
+          }
+        } catch (e) { /* try next provider */ }
+      }
+      return null;
+    }
+
+    function convert(eur, cur, rates) {
+      if (eur == null || !rates || rates[cur] == null) return null;
+      const step = (CURRENCIES[cur] && CURRENCIES[cur].step) || 1;
+      return Math.round((eur * rates[cur]) / step) * step;
+    }
+
+    // ------------------------------------------------------------------
+    // Small UI atoms
+    // ------------------------------------------------------------------
     function Badge({ children, color }) {
       return <span className={"inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold " + color}>{children}</span>;
     }
 
-    function PriceCard({ p, onOpen }) {
+    // Secondary (converted) price line
+    function ConvertedLine({ eur, cur, rates, className }) {
+      const v = convert(eur, cur, rates);
+      if (v == null) {
+        if (eur == null) return null;
+        return <div className={"text-slate-500 " + (className || "")}>{cur}: connect once for rate</div>;
+      }
+      return <div className={className}>{fmtMoney(v, cur)}</div>;
+    }
+
+    // ------------------------------------------------------------------
+    // Price card (search result)
+    // ------------------------------------------------------------------
+    function PriceCard({ p, cur, rates, onOpen }) {
       const needsPrice = p.eur == null;
       return (
         <button onClick={() => onOpen(p)}
@@ -87,86 +179,163 @@
           </div>
           <div className="text-right shrink-0">
             <div className="text-2xl font-extrabold text-emerald-400 leading-none">
-              {p.eur != null ? fmtEur(p.eur) : "—"}
+              {p.eur != null ? fmtMoney(p.eur, "EUR") : "—"}
             </div>
-            <div className="text-sm text-sky-300 mt-1">
-              {p.huf != null ? fmtHuf(p.huf) : (p.eur != null ? "~" + fmtHuf(Math.round(p.eur * EUR_HUF / 1000) * 1000) : "")}
-            </div>
+            <ConvertedLine eur={p.eur} cur={cur} rates={rates} className="text-sm text-sky-300 mt-1" />
           </div>
         </button>
       );
     }
 
-    // ---------- Edit sheet ----------
-    function EditSheet({ p, onClose, onSaved }) {
-      const [eur, setEur] = useState(p.eur ?? "");
-      const [huf, setHuf] = useState(p.huf ?? "");
-      const [stock, setStock] = useState(p.stock ?? "");
+    // ------------------------------------------------------------------
+    // Add / Edit sheet
+    // ------------------------------------------------------------------
+    function EditSheet({ p, isNew, cur, rates, existingIds, onClose, onSave, onDelete }) {
+      const [code, setCode] = useState(p.code ?? "");
       const [name, setName] = useState(p.name ?? "");
+      const [category, setCategory] = useState(p.category ?? "");
+      const [eur, setEur] = useState(p.eur ?? "");
+      const [stock, setStock] = useState(p.stock ?? "");
+      const [err, setErr] = useState("");
+
+      const previewEur = eur === "" ? null : Number(eur);
 
       const save = (verified) => {
-        const patch = {
+        if (isNew) {
+          const nid = norm(code);
+          if (!nid) { setErr("Enter a code."); return; }
+          if (existingIds.includes(nid)) { setErr("That code already exists."); return; }
+        }
+        onSave({
+          id: isNew ? norm(code) : p.id,
+          code: isNew ? code.trim() : p.code,
+          name: name.trim(),
+          category: category.trim() || "Uncategorised",
           eur: eur === "" ? null : Number(eur),
-          huf: huf === "" ? null : Number(huf),
           stock: stock === "" ? null : Number(stock),
-          name,
           verified,
-        };
-        saveOverride(p.id, patch);
-        onSaved({ ...p, ...patch });
+        });
       };
 
       return (
         <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/60" onClick={onClose}>
-          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700"
+          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700 max-h-[92vh] overflow-y-auto"
                onClick={(e) => e.stopPropagation()}>
             <div className="w-10 h-1.5 bg-slate-600 rounded-full mx-auto mb-4"></div>
-            <div className="flex items-center justify-between mb-1">
-              <h2 className="text-2xl font-bold text-white">{p.code}</h2>
-              {p.verified
-                ? <Badge color="bg-emerald-500/20 text-emerald-300">✓ verified</Badge>
-                : <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
-            </div>
-            <p className="text-slate-400 text-sm mb-4">{p.category}</p>
+
+            {isNew ? (
+              <>
+                <h2 className="text-xl font-bold text-white mb-3">Add a sword</h2>
+                <label className="block text-xs text-slate-400 mb-1">Code (from the tag)</label>
+                <input value={code} onChange={(e) => setCode(e.target.value)} autoCapitalize="characters"
+                  placeholder="e.g. 9374A"
+                  className="w-full bg-slate-800 text-white text-lg rounded-xl px-4 py-3 mb-3 border border-slate-700" />
+              </>
+            ) : (
+              <div className="flex items-center justify-between mb-1">
+                <h2 className="text-2xl font-bold text-white">{p.code}</h2>
+                {p.verified
+                  ? <Badge color="bg-emerald-500/20 text-emerald-300">✓ verified</Badge>
+                  : <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
+              </div>
+            )}
 
             <label className="block text-xs text-slate-400 mb-1">Name / character</label>
             <input value={name} onChange={(e) => setName(e.target.value)}
               className="w-full bg-slate-800 text-white rounded-xl px-4 py-3 mb-3 border border-slate-700" />
 
-            <div className="grid grid-cols-2 gap-3 mb-3">
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Price (EUR €)</label>
-                <input type="number" inputMode="decimal" value={eur} onChange={(e) => setEur(e.target.value)}
-                  className="w-full bg-slate-800 text-emerald-300 text-xl font-bold rounded-xl px-4 py-3 border border-slate-700" />
-              </div>
-              <div>
-                <label className="block text-xs text-slate-400 mb-1">Price (Forint Ft)</label>
-                <input type="number" inputMode="numeric" value={huf} onChange={(e) => setHuf(e.target.value)}
-                  className="w-full bg-slate-800 text-sky-300 text-xl font-bold rounded-xl px-4 py-3 border border-slate-700" />
-              </div>
+            <label className="block text-xs text-slate-400 mb-1">Category / series</label>
+            <input value={category} onChange={(e) => setCategory(e.target.value)}
+              className="w-full bg-slate-800 text-white rounded-xl px-4 py-3 mb-3 border border-slate-700" />
+
+            <label className="block text-xs text-slate-400 mb-1">Price (EUR €) — the base price</label>
+            <input type="number" inputMode="decimal" value={eur} onChange={(e) => setEur(e.target.value)}
+              className="w-full bg-slate-800 text-emerald-300 text-2xl font-bold rounded-xl px-4 py-3 border border-slate-700" />
+            <div className="text-sm text-sky-300 h-5 mb-3 mt-1">
+              {previewEur != null && (convert(previewEur, cur, rates) != null
+                ? "≈ " + fmtMoney(convert(previewEur, cur, rates), cur) + " (live)"
+                : "")}
             </div>
 
             <label className="block text-xs text-slate-400 mb-1">In stock (balance)</label>
             <input type="number" inputMode="numeric" value={stock} onChange={(e) => setStock(e.target.value)}
-              className="w-full bg-slate-800 text-white rounded-xl px-4 py-3 mb-5 border border-slate-700" />
+              className="w-full bg-slate-800 text-white rounded-xl px-4 py-3 mb-4 border border-slate-700" />
+
+            {err && <div className="text-rose-400 text-sm mb-3">{err}</div>}
 
             <div className="flex gap-3">
-              <button onClick={() => save(p.verified)}
+              <button onClick={() => save(p.verified ?? false)}
                 className="flex-1 bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3.5">
-                Save
+                {isNew ? "Add" : "Save"}
               </button>
               <button onClick={() => save(true)}
                 className="flex-1 bg-emerald-600 active:bg-emerald-500 text-white font-semibold rounded-xl py-3.5">
-                ✓ Confirm price
+                ✓ {isNew ? "Add & confirm" : "Confirm price"}
               </button>
             </div>
-            <button onClick={onClose} className="w-full text-slate-400 text-sm py-3 mt-1">Close</button>
+
+            {!isNew && (
+              <button onClick={() => { if (confirm("Delete " + p.code + "?")) onDelete(p.id); }}
+                className="w-full text-rose-400 text-sm py-3 mt-1">Delete this sword</button>
+            )}
+            <button onClick={onClose} className="w-full text-slate-400 text-sm py-2">Close</button>
           </div>
         </div>
       );
     }
 
-    // ---------- Camera / OCR scanner ----------
+    // ------------------------------------------------------------------
+    // Currency picker
+    // ------------------------------------------------------------------
+    function CurrencyPicker({ cur, rates, meta, onPick, onRefresh, onClose }) {
+      const [busy, setBusy] = useState(false);
+      const doRefresh = async () => { setBusy(true); await onRefresh(); setBusy(false); };
+      const ageText = (() => {
+        if (!meta || !meta.fetchedAt) return "No live rate yet — connect to the internet once.";
+        const h = Math.round((Date.now() - meta.fetchedAt) / 3600000);
+        if (h < 1) return "Live rates, updated just now.";
+        if (h < 48) return "Live rates, updated " + h + "h ago.";
+        return "Offline rates from " + (meta.date || "earlier") + ".";
+      })();
+      return (
+        <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/60" onClick={onClose}>
+          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700 max-h-[85vh] overflow-y-auto"
+               onClick={(e) => e.stopPropagation()}>
+            <div className="w-10 h-1.5 bg-slate-600 rounded-full mx-auto mb-4"></div>
+            <h2 className="text-xl font-bold text-white mb-1">Convert prices to…</h2>
+            <p className="text-xs text-slate-400 mb-4">{ageText}</p>
+            <div className="grid grid-cols-2 gap-2 mb-4">
+              {CURRENCY_CODES.map((c) => {
+                const sample = convert(100, c, rates);
+                const active = c === cur;
+                return (
+                  <button key={c} onClick={() => onPick(c)}
+                    className={"text-left rounded-xl px-3 py-2.5 border " + (active
+                      ? "bg-emerald-600/20 border-emerald-500"
+                      : "bg-slate-800 border-slate-700 active:bg-slate-700")}>
+                    <div className="flex items-center justify-between">
+                      <span className="text-white font-bold">{c}</span>
+                      {active && <span className="text-emerald-400">✓</span>}
+                    </div>
+                    <div className="text-xs text-slate-400 truncate">{CURRENCIES[c].name}</div>
+                    <div className="text-xs text-sky-300 mt-0.5">{sample != null ? "€100 ≈ " + fmtMoney(sample, c) : "—"}</div>
+                  </button>
+                );
+              })}
+            </div>
+            <button onClick={doRefresh} disabled={busy}
+              className="w-full bg-slate-700 active:bg-slate-600 disabled:opacity-50 text-white font-semibold rounded-xl py-3.5 mb-2">
+              {busy ? "Updating…" : "↻ Update exchange rates now"}
+            </button>
+            <button onClick={onClose} className="w-full text-slate-400 text-sm py-3">Close</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ------------------------------------------------------------------
+    // Camera / OCR scanner
+    // ------------------------------------------------------------------
     function Scanner({ onCode, onClose }) {
       const videoRef = useRef(null);
       const canvasRef = useRef(null);
@@ -179,25 +348,23 @@
         let cancelled = false;
         (async () => {
           try {
-            const stream = await navigator.mediaDevices.getUserMedia({
-              video: { facingMode: { ideal: "environment" } }, audio: false,
-            });
-            if (cancelled) { stream.getTracks().forEach(t => t.stop()); return; }
+            const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+            if (cancelled) { stream.getTracks().forEach((t) => t.stop()); return; }
             streamRef.current = stream;
             if (videoRef.current) { videoRef.current.srcObject = stream; await videoRef.current.play(); }
             setStatus("Point at the code, then tap Capture");
           } catch (e) {
-            setStatus("Camera unavailable — type the code instead. (" + (e.message || e.name) + ")");
+            setStatus("Camera unavailable — type the code instead.");
           }
         })();
-        return () => { cancelled = true; if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop()); };
+        return () => { if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop()); };
       }, []);
 
       const capture = async () => {
         const v = videoRef.current, c = canvasRef.current;
         if (!v || !c || !v.videoWidth) return;
+        if (typeof Tesseract === "undefined") { setStatus("Reader not loaded — type the code instead."); return; }
         setBusy(true); setCandidates([]); setStatus("Reading… hold still");
-        // Crop the centre band (where the code usually sits) for a cleaner read.
         const cw = v.videoWidth, ch = v.videoHeight;
         const cropH = Math.round(ch * 0.5), cropY = Math.round(ch * 0.25);
         c.width = cw; c.height = cropH;
@@ -207,9 +374,8 @@
             tessedit_char_whitelist: "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ()-",
           });
           const text = (data.text || "").toUpperCase();
-          // Pull out plausible code tokens: 2+ digit runs, optionally with a letter/-suffix.
           const found = new Set();
-          (text.match(/\(?\d{2,6}[A-Z]?(?:-\d)?\)?/g) || []).forEach(m => {
+          (text.match(/\(?\d{2,6}[A-Z]?(?:-\d)?\)?/g) || []).forEach((m) => {
             const clean = m.replace(/[()]/g, "");
             if (digitsOf(clean).length >= 2) found.add(clean);
           });
@@ -227,7 +393,6 @@
           <div className="relative flex-1 overflow-hidden">
             <video ref={videoRef} playsInline muted className="absolute inset-0 w-full h-full object-cover"></video>
             <canvas ref={canvasRef} className="hidden"></canvas>
-            {/* aiming guide */}
             <div className="absolute inset-x-6 top-1/4 h-1/2 border-2 border-emerald-400/80 rounded-2xl pointer-events-none"></div>
             <div className="absolute top-0 inset-x-0 safe-top p-4 flex justify-between items-start">
               <span className="bg-black/60 text-white text-sm px-3 py-1.5 rounded-full">{status}</span>
@@ -237,16 +402,14 @@
               <div className="absolute bottom-4 inset-x-4 flex flex-wrap gap-2 justify-center">
                 {candidates.map((c) => (
                   <button key={c} onClick={() => onCode(c)}
-                    className="bg-emerald-600 active:bg-emerald-500 text-white text-lg font-bold px-5 py-3 rounded-2xl">
-                    {c}
-                  </button>
+                    className="bg-emerald-600 active:bg-emerald-500 text-white text-lg font-bold px-5 py-3 rounded-2xl">{c}</button>
                 ))}
               </div>
             )}
           </div>
-          <div className="safe-bottom bg-slate-900 p-4 flex gap-3">
+          <div className="safe-bottom bg-slate-900 p-4">
             <button onClick={capture} disabled={busy}
-              className="flex-1 bg-emerald-600 active:bg-emerald-500 disabled:opacity-50 text-white text-lg font-bold rounded-2xl py-4">
+              className="w-full bg-emerald-600 active:bg-emerald-500 disabled:opacity-50 text-white text-lg font-bold rounded-2xl py-4">
               {busy ? "Reading…" : "📷 Capture"}
             </button>
           </div>
@@ -254,38 +417,104 @@
       );
     }
 
-    // ---------- Data menu ----------
-    function DataMenu({ products, onClose, onReset }) {
-      const fileRef = useRef(null);
-      const total = products.length;
-      const verified = products.filter(p => p.verified).length;
-      const noPrice = products.filter(p => p.eur == null).length;
+    // ------------------------------------------------------------------
+    // Data menu (add / import / export / reset)
+    // ------------------------------------------------------------------
+    function csvEscape(v) {
+      if (v == null) return "";
+      const s = String(v);
+      return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    }
+    function toCSV(products) {
+      const head = ["code", "name", "category", "eur", "stock", "verified"];
+      const rows = products.map((p) => [p.code, p.name, p.category, p.eur ?? "", p.stock ?? "", p.verified ? "true" : "false"].map(csvEscape).join(","));
+      return head.join(",") + "\n" + rows.join("\n");
+    }
+    // Minimal CSV parser (handles quoted fields, commas and newlines inside quotes).
+    function parseCSV(text) {
+      const rows = []; let row = [], field = "", i = 0, q = false;
+      text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      while (i < text.length) {
+        const ch = text[i];
+        if (q) {
+          if (ch === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
+          else field += ch;
+        } else {
+          if (ch === '"') q = true;
+          else if (ch === ",") { row.push(field); field = ""; }
+          else if (ch === "\n") { row.push(field); rows.push(row); row = []; field = ""; }
+          else field += ch;
+        }
+        i++;
+      }
+      if (field !== "" || row.length) { row.push(field); rows.push(row); }
+      return rows.filter((r) => r.length && r.some((c) => c !== ""));
+    }
+    function rowsToProducts(rows) {
+      if (!rows.length) return [];
+      const head = rows[0].map((h) => h.trim().toLowerCase());
+      const idx = (n) => head.indexOf(n);
+      const ci = idx("code"), ni = idx("name"), gi = idx("category"), ei = idx("eur"), si = idx("stock"), vi = idx("verified");
+      if (ci < 0) throw new Error("CSV needs a 'code' column.");
+      const out = [];
+      for (let r = 1; r < rows.length; r++) {
+        const row = rows[r]; const code = (row[ci] || "").trim();
+        if (!code) continue;
+        const num = (x) => { const v = (x || "").toString().trim(); return v === "" ? null : Number(v.replace(/[^0-9.\-]/g, "")); };
+        out.push({
+          id: norm(code), code,
+          name: ni >= 0 ? (row[ni] || "").trim() : "",
+          category: gi >= 0 ? (row[gi] || "").trim() || "Uncategorised" : "Uncategorised",
+          eur: ei >= 0 ? num(row[ei]) : null,
+          stock: si >= 0 ? num(row[si]) : null,
+          verified: vi >= 0 ? /true|yes|1/i.test(row[vi] || "") : false,
+        });
+      }
+      return out;
+    }
 
-      const doExport = () => {
-        const blob = new Blob([JSON.stringify(products, null, 2)], { type: "application/json" });
+    function DataMenu({ products, onClose, onReplace, onReset, onAdd }) {
+      const jsonRef = useRef(null);
+      const csvRef = useRef(null);
+      const total = products.length;
+      const verified = products.filter((p) => p.verified).length;
+      const noPrice = products.filter((p) => p.eur == null).length;
+
+      const download = (text, name, type) => {
+        const blob = new Blob([text], { type });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = url; a.download = "sword-prices-" + new Date().toISOString().slice(0, 10) + ".json";
-        a.click(); URL.revokeObjectURL(url);
+        a.href = url; a.download = name; a.click(); URL.revokeObjectURL(url);
       };
-      const doImport = (e) => {
+      const stamp = () => new Date().toISOString().slice(0, 10);
+      const exportJSON = () => download(JSON.stringify(products, null, 2), "sword-prices-" + stamp() + ".json", "application/json");
+      const exportCSV = () => download(toCSV(products), "sword-prices-" + stamp() + ".csv", "text/csv");
+
+      const importJSON = (e) => {
         const f = e.target.files[0]; if (!f) return;
         const r = new FileReader();
         r.onload = () => {
           try {
             const arr = JSON.parse(r.result);
-            const overrides = {};
-            arr.forEach((p) => { const id = norm(p.code); if (id) overrides[id] = { eur: p.eur, huf: p.huf, stock: p.stock, name: p.name, verified: !!p.verified }; });
-            localStorage.setItem(STORE_KEY, JSON.stringify(overrides));
-            location.reload();
-          } catch (err) { alert("Could not read that file."); }
+            if (!Array.isArray(arr)) throw new Error();
+            onReplace(arr.map((p, i) => ({ id: idFor(p.code, i), code: p.code, name: p.name || "", category: p.category || "Uncategorised", eur: p.eur ?? null, stock: p.stock ?? null, verified: !!p.verified })));
+          } catch (err) { alert("Could not read that JSON file."); }
         };
-        r.readAsText(f);
+        r.readAsText(f); e.target.value = "";
+      };
+      const importCSV = (e) => {
+        const f = e.target.files[0]; if (!f) return;
+        const r = new FileReader();
+        r.onload = () => {
+          try { onReplace(rowsToProducts(parseCSV(r.result))); }
+          catch (err) { alert(err.message || "Could not read that CSV file."); }
+        };
+        r.readAsText(f); e.target.value = "";
       };
 
       return (
         <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/60" onClick={onClose}>
-          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700" onClick={(e) => e.stopPropagation()}>
+          <div className="w-full max-w-md bg-slate-900 rounded-t-3xl p-5 safe-bottom border-t border-slate-700 max-h-[90vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
             <div className="w-10 h-1.5 bg-slate-600 rounded-full mx-auto mb-4"></div>
             <h2 className="text-xl font-bold text-white mb-3">Price data</h2>
             <div className="grid grid-cols-3 gap-2 mb-4 text-center">
@@ -293,29 +522,61 @@
               <div className="bg-slate-800 rounded-xl py-3"><div className="text-2xl font-bold text-emerald-400">{verified}</div><div className="text-xs text-slate-400">confirmed</div></div>
               <div className="bg-slate-800 rounded-xl py-3"><div className="text-2xl font-bold text-rose-400">{noPrice}</div><div className="text-xs text-slate-400">no price</div></div>
             </div>
-            <button onClick={doExport} className="w-full bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3.5 mb-2">⬇︎ Export / back up prices (JSON)</button>
-            <button onClick={() => fileRef.current.click()} className="w-full bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3.5 mb-2">⬆︎ Import prices from file</button>
-            <input ref={fileRef} type="file" accept="application/json" className="hidden" onChange={doImport} />
-            <button onClick={onReset} className="w-full bg-rose-900/60 active:bg-rose-800 text-rose-200 font-semibold rounded-xl py-3.5 mb-2">↺ Reset all edits to original</button>
+
+            <button onClick={onAdd} className="w-full bg-emerald-600 active:bg-emerald-500 text-white font-semibold rounded-xl py-3.5 mb-3">＋ Add a sword</button>
+
+            <div className="text-xs text-slate-400 mb-1 mt-1">Back up / transfer between phones</div>
+            <div className="grid grid-cols-2 gap-2 mb-2">
+              <button onClick={exportCSV} className="bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3">⬇︎ Export CSV</button>
+              <button onClick={exportJSON} className="bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3">⬇︎ Export JSON</button>
+              <button onClick={() => csvRef.current.click()} className="bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3">⬆︎ Import CSV</button>
+              <button onClick={() => jsonRef.current.click()} className="bg-slate-700 active:bg-slate-600 text-white font-semibold rounded-xl py-3">⬆︎ Import JSON</button>
+            </div>
+            <p className="text-xs text-slate-500 mb-3">Importing replaces the whole list. CSV columns: <span className="text-slate-300">code, name, category, eur, stock, verified</span> — edit it in Excel or Google Sheets.</p>
+            <input ref={jsonRef} type="file" accept="application/json,.json" className="hidden" onChange={importJSON} />
+            <input ref={csvRef} type="file" accept=".csv,text/csv" className="hidden" onChange={importCSV} />
+
+            <button onClick={onReset} className="w-full bg-rose-900/60 active:bg-rose-800 text-rose-200 font-semibold rounded-xl py-3.5 mb-2">↺ Reset to the original built-in list</button>
             <button onClick={onClose} className="w-full text-slate-400 text-sm py-3">Close</button>
           </div>
         </div>
       );
     }
 
-    // ---------- Main app ----------
+    // ------------------------------------------------------------------
+    // Main app
+    // ------------------------------------------------------------------
     function App() {
-      const [products, setProducts] = useState(loadProducts);
+      const [products, setProducts] = useState(loadCatalog);
       const [query, setQuery] = useState("");
+      const [cur, setCur] = useState(() => localStorage.getItem(CURRENCY_KEY) || "HUF");
+      const [ratesState, setRatesState] = useState(loadRates);
+      const rates = ratesState && ratesState.rates;
+
       const [scanning, setScanning] = useState(false);
-      const [editing, setEditing] = useState(null);
+      const [editing, setEditing] = useState(null);   // product being edited
+      const [adding, setAdding] = useState(false);
       const [menu, setMenu] = useState(false);
+      const [curPicker, setCurPicker] = useState(false);
       const searchRef = useRef(null);
 
-      const updateProduct = (updated) => {
-        setProducts((prev) => prev.map((p) => p.id === updated.id ? updated : p));
-        setEditing(null);
+      // Persist catalog + currency choice.
+      const commit = (list) => { setProducts(list); saveCatalog(list); };
+      useEffect(() => { localStorage.setItem(CURRENCY_KEY, cur); }, [cur]);
+
+      // Fetch live rates on load if we have none or they're stale (>12h).
+      useEffect(() => {
+        const stale = !ratesState || !ratesState.fetchedAt || (Date.now() - ratesState.fetchedAt > 12 * 3600000);
+        if (stale && navigator.onLine) fetchRates().then((r) => { if (r) setRatesState(r); });
+      }, []);
+      const refreshRates = async () => { const r = await fetchRates(); if (r) setRatesState(r); return r; };
+
+      const upsert = (prod) => {
+        const exists = products.some((p) => p.id === prod.id);
+        commit(exists ? products.map((p) => p.id === prod.id ? prod : p) : [...products, prod]);
+        setEditing(null); setAdding(false);
       };
+      const remove = (id) => { commit(products.filter((p) => p.id !== id)); setEditing(null); };
 
       const results = useMemo(() => {
         const q = query.trim();
@@ -339,6 +600,7 @@
       }, [query, products]);
 
       const exact = results.length && norm(results[0].code) === norm(query.trim());
+      const existingIds = products.map((p) => p.id);
 
       return (
         <div className="max-w-md mx-auto min-h-screen flex flex-col">
@@ -346,7 +608,10 @@
           <div className="safe-top bg-slate-900 px-4 pt-4 pb-3 sticky top-0 z-20 border-b border-slate-800">
             <div className="flex items-center justify-between mb-3">
               <h1 className="text-lg font-bold text-white flex items-center gap-2">🗡️ Sword Prices</h1>
-              <button onClick={() => setMenu(true)} className="text-slate-400 text-sm bg-slate-800 rounded-full px-3 py-1.5">Data</button>
+              <div className="flex items-center gap-2">
+                <button onClick={() => setCurPicker(true)} className="text-emerald-300 text-sm font-semibold bg-slate-800 rounded-full px-3 py-1.5">€ → {cur}</button>
+                <button onClick={() => setMenu(true)} className="text-slate-400 text-sm bg-slate-800 rounded-full px-3 py-1.5">Data</button>
+              </div>
             </div>
             <div className="flex gap-2">
               <input ref={searchRef} value={query} onChange={(e) => setQuery(e.target.value)}
@@ -370,57 +635,63 @@
               </div>
             )}
 
-            {query && exact && (
-              <div className="mb-3">
-                {(() => {
-                  const p = results[0];
-                  return (
-                    <div className="bg-gradient-to-br from-emerald-900/40 to-slate-800 rounded-3xl p-5 border border-emerald-700/50">
-                      <div className="flex items-center gap-2 mb-1">
-                        <span className="text-2xl font-bold text-white">{p.code}</span>
-                        {!p.verified && <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
+            {query && exact && (() => {
+              const p = results[0];
+              const conv = convert(p.eur, cur, rates);
+              return (
+                <div className="mb-3">
+                  <div className="bg-gradient-to-br from-emerald-900/40 to-slate-800 rounded-3xl p-5 border border-emerald-700/50">
+                    <div className="flex items-center gap-2 mb-1">
+                      <span className="text-2xl font-bold text-white">{p.code}</span>
+                      {!p.verified && <Badge color="bg-amber-500/20 text-amber-300">unverified</Badge>}
+                    </div>
+                    <div className="text-slate-300 mb-4">{p.name || p.category}</div>
+                    <div className="flex items-end justify-between">
+                      <div>
+                        <div className="text-5xl font-extrabold text-emerald-400 leading-none">{p.eur != null ? fmtMoney(p.eur, "EUR") : "—"}</div>
+                        <div className="text-xl text-sky-300 mt-2">
+                          {conv != null ? fmtMoney(conv, cur) : (p.eur != null ? cur + ": connect once for live rate" : "price not set")}
+                        </div>
                       </div>
-                      <div className="text-slate-300 mb-4">{p.name || p.category}</div>
-                      <div className="flex items-end justify-between">
-                        <div>
-                          <div className="text-5xl font-extrabold text-emerald-400 leading-none">{p.eur != null ? fmtEur(p.eur) : "—"}</div>
-                          <div className="text-lg text-sky-300 mt-2">{p.huf != null ? fmtHuf(p.huf) : (p.eur != null ? "~" + fmtHuf(Math.round(p.eur*EUR_HUF/1000)*1000) : "price not set")}</div>
-                        </div>
-                        <div className="text-right">
-                          {p.stock != null && <div className="text-sm text-slate-400 mb-2">{p.stock} in stock</div>}
-                          <button onClick={() => setEditing(p)} className="bg-slate-700 active:bg-slate-600 text-white text-sm font-semibold rounded-xl px-4 py-2">Edit</button>
-                        </div>
+                      <div className="text-right">
+                        {p.stock != null && <div className="text-sm text-slate-400 mb-2">{p.stock} in stock</div>}
+                        <button onClick={() => setEditing(p)} className="bg-slate-700 active:bg-slate-600 text-white text-sm font-semibold rounded-xl px-4 py-2">Edit</button>
                       </div>
                     </div>
-                  );
-                })()}
-              </div>
-            )}
+                  </div>
+                </div>
+              );
+            })()}
 
             {query && !exact && results.length > 0 && (
               <div className="text-xs text-slate-500 mb-2">{results.length} match{results.length > 1 ? "es" : ""}</div>
             )}
-            {query && (exact ? results.slice(1) : results).map((p) => <PriceCard key={p.id} p={p} onOpen={setEditing} />)}
+            {query && (exact ? results.slice(1) : results).map((p) => <PriceCard key={p.id} p={p} cur={cur} rates={rates} onOpen={setEditing} />)}
 
             {query && results.length === 0 && (
               <div className="text-center mt-16 text-slate-500">
                 <div className="text-4xl mb-3">🤔</div>
                 <p>No sword found for "<span className="text-slate-300">{query}</span>".</p>
-                <p className="text-sm mt-1">Check the code or try just the digits.</p>
+                <p className="text-sm mt-1">Check the code, or add it from the <span className="text-slate-300">Data</span> menu.</p>
               </div>
             )}
           </div>
 
           {scanning && <Scanner onClose={() => setScanning(false)} onCode={(c) => { setQuery(c); setScanning(false); searchRef.current?.focus(); }} />}
-          {editing && <EditSheet p={editing} onClose={() => setEditing(null)} onSaved={updateProduct} />}
-          {menu && <DataMenu products={products} onClose={() => setMenu(false)} onReset={() => { localStorage.removeItem(STORE_KEY); location.reload(); }} />}
+          {editing && <EditSheet p={editing} isNew={false} cur={cur} rates={rates} existingIds={existingIds} onClose={() => setEditing(null)} onSave={upsert} onDelete={remove} />}
+          {adding && <EditSheet p={{ code: "", name: "", category: "", eur: "", stock: "" }} isNew={true} cur={cur} rates={rates} existingIds={existingIds} onClose={() => setAdding(false)} onSave={upsert} onDelete={() => {}} />}
+          {curPicker && <CurrencyPicker cur={cur} rates={rates} meta={ratesState} onPick={(c) => { setCur(c); setCurPicker(false); }} onRefresh={refreshRates} onClose={() => setCurPicker(false)} />}
+          {menu && <DataMenu products={products}
+            onClose={() => setMenu(false)}
+            onAdd={() => { setMenu(false); setAdding(true); }}
+            onReplace={(list) => { commit(list); setMenu(false); }}
+            onReset={() => { if (confirm("Reset to the original built-in list? Your edits will be lost.")) { localStorage.removeItem(CATALOG_KEY); localStorage.removeItem(OLD_OVR_KEY); commit(buildSeed()); setMenu(false); } }} />}
         </div>
       );
     }
 
     ReactDOM.createRoot(document.getElementById("root")).render(<App />);
 
-    // Register the service worker for offline use (ignored when opened via file://).
     if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
       window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
     }

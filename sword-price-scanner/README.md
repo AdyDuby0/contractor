@@ -1,8 +1,9 @@
 # 🗡️ Sword Price Scanner
 
 A phone app for pricing swords quickly at conventions. Point the camera at a
-tag (or type the code), and it instantly shows the price in **EUR (€)** and
-**Hungarian Forint (Ft)**, plus how many are in stock.
+tag (or type the code), and it instantly shows the price in **EUR (€)** plus a
+**live-converted second currency** for wherever you're selling, and how many
+are in stock.
 
 It's a **Progressive Web App (PWA)** — no app store needed. It runs in the
 phone's browser and can be "installed" to the home screen so it opens like a
@@ -17,11 +18,52 @@ normal app and works **offline** at the venue.
   cleanly — you can always just type the 3–4 digit code, it's very fast.)
 - **Type a code** – e.g. `9374A`, `661`, `745`. Partial codes and "digits only"
   both work.
-- **See the price** – big EUR price, Forint price, and stock count.
-- **Edit prices on the phone** – tap any item to change its price/stock and
-  **Confirm** it. Changes are saved on the phone.
-- **Back up / share data** – *Data → Export* saves all prices to a file you can
-  keep or send to another phone (*Import*).
+- **See the price** – big **EUR** price (the base price) plus the same price
+  **converted live** into your chosen currency, and the stock count.
+- **Pick the currency** – tap **€ → XXX** in the top bar to choose the country's
+  currency (HUF, CZK, PLN, GBP, USD, and more). EUR always stays the base; the
+  second line updates with live exchange rates.
+- **Update the list anywhere** – add / edit / delete swords in the app, or
+  import a spreadsheet (CSV) — see *Updating prices on the road* below.
+- **Confirm prices** – tap an item and **✓ Confirm** so it loses the "unverified"
+  badge. Changes save on the phone.
+
+---
+
+## 💱 Live currency conversion
+
+EUR is the **base price** (the source of truth). The app converts it live into
+one other currency of your choice:
+
+- Tap **€ → XXX** (top bar) to open the currency picker and choose the country
+  you're selling in. Your choice is remembered.
+- Rates come from a free European Central Bank feed and are **cached on the
+  phone**, so the last known rate keeps working **offline**. The picker shows how
+  fresh they are and has an **"Update exchange rates now"** button.
+- Converted prices are rounded to a sensible cash amount (e.g. HUF to the
+  nearest 500, USD to the nearest 1).
+- **Tip:** open the app on Wi-Fi when you arrive in a new country to refresh the
+  rate for the day.
+
+---
+
+## 🔄 Updating prices on the road
+
+Two ways, both reliable:
+
+1. **In the app** – *Data → ＋ Add a sword* to add a new code, or tap any sword
+   to edit its price / stock / name, or **Delete** it. Saved on the phone.
+2. **Import a spreadsheet (CSV)** – keep the master list in Excel or Google
+   Sheets, export it as **CSV**, then *Data → Import CSV*. This replaces the
+   whole list at once — ideal for big updates or per-country price lists.
+   - Columns: `code, name, category, eur, stock, verified` (only `code` is
+     required). *Data → Export CSV* gives you a correctly-formatted starting file.
+   - *Export / Import JSON* does the same with full fidelity — handy for copying
+     everything to a second phone.
+
+> **Note:** the app deliberately does **not** auto-read the handwritten paper
+> sheet — handwriting can't be read reliably enough to trust at the till. Edit in
+> the app or import a spreadsheet instead.
 
 ---
 
@@ -89,11 +131,18 @@ then open <http://localhost:8000/>.
 | `manifest.webmanifest` | Makes it installable as an app. |
 | `icons/` | Home-screen icons. |
 
-## Editing prices in bulk
-Prices can be changed right in the app. If you'd rather edit many at once,
-*Export* the JSON, edit it, and *Import* it back — or edit `products.js`
-directly (that's the original list everyone starts from).
+## What needs the internet (and what doesn't)
 
-Notes on first launch: the app pulls React/Tailwind and the OCR engine from the
-internet the first time and caches them, so **open it once with internet
-before the event** — after that it works offline.
+The app itself is **fully self-contained** — React, Tailwind and the code are
+bundled in `vendor/`, so search, pricing and editing all work offline
+immediately. Two things reach the internet when available:
+
+- **Exchange rates** – fetched and then cached; last known rate works offline.
+- **Camera OCR** – downloads its reading model on the first scan, then it's
+  cached.
+
+So **open the app once on Wi-Fi before an event** to warm both up. After that it
+runs offline; typing codes and EUR prices never needed the internet anyway.
+
+The original built-in price list lives in `products.js`. *Data → Reset to the
+original built-in list* restores it if you ever want to start over.

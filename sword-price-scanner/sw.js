@@ -2,7 +2,7 @@
  * All core libraries are bundled in vendor/, so the app works offline with no
  * external dependencies. Bump CACHE when you change any app file so phones pick
  * up the new version. */
-const CACHE = "sword-scanner-v2";
+const CACHE = "sword-scanner-v3";
 
 const APP_SHELL = [
   "./",
@@ -38,8 +38,12 @@ self.addEventListener("activate", (e) => {
 
 self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
+  // Only manage same-origin requests. Cross-origin calls (e.g. the live
+  // exchange-rate API, Tesseract language files) pass straight through so
+  // they always hit the network and are never served stale.
+  if (new URL(e.request.url).origin !== self.location.origin) return;
   // Cache-first, fall back to network, then update the cache. Keeps the app
-  // instant and working offline; Tesseract language files also get cached.
+  // instant and working offline.
   e.respondWith(
     caches.match(e.request).then((hit) => {
       const net = fetch(e.request).then((res) => {
